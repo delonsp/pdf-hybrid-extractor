@@ -46,9 +46,7 @@ Extrai texto de PDF.
 }
 ```
 
-## Deploy no Dokploy
+## Deploy
 
-1. Criar serviço vinculado a este repo
-2. Configurar variáveis de ambiente
-3. Network: `dokploy-network`
-4. Porta: `5050`
+Roda na VPS Magalu via docker compose (sem Dokploy). Passo a passo na seção
+**Deploy** do `CLAUDE.md`. Porta: `5050`.

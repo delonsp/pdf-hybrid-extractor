@@ -85,7 +85,8 @@ class TestRespostaDocx:
                       "pages_deadline_skipped", "deadline_exceeded", "caller_gone",
                       "failed_pages", "text_truncated", "text", "image_analysis",
                       "analysis_unseparated", "vision_diagnostics",
-                      "pages_output_truncated", "minio_path", "minio_stored",
+                      "pages_output_truncated", "vision_models",
+                      "pages_model_redirected", "minio_path", "minio_stored",
                       "minio_error"):
             assert chave in j, f"resposta de DOCX sem a chave {chave!r}"
 

@@ -39,21 +39,101 @@ class TestModelVersionVisivel:
         import logging
         with caplog.at_level(logging.INFO):
             for _ in range(5):
-                pdfx._log_model_version("alias", _Resp(model_version="v1"))
+                pdfx._log_model_version("gemini-flash-latest", _Resp(model_version="v1"))
         assert len([r for r in caplog.records if "[modelo]" in r.message]) == 1
 
     def test_troca_de_alias_vira_warning(self, caplog):
         """O evento que o C1 existe pra pegar: a Google trocou o alias embaixo."""
         import logging
         with caplog.at_level(logging.INFO):
-            pdfx._log_model_version("alias", _Resp(model_version="gemini-3.5-flash"))
-            pdfx._log_model_version("alias", _Resp(model_version="gemini-3.6-flash"))
+            pdfx._log_model_version("gemini-flash-latest", _Resp(model_version="gemini-3.5-flash"))
+            pdfx._log_model_version("gemini-flash-latest", _Resp(model_version="gemini-3.6-flash"))
         avisos = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert avisos and "MUDOU" in avisos[0].message
 
     def test_resposta_sem_model_version_nao_quebra(self):
         pdfx._log_model_version("alias", _Resp())  # não levanta
         assert pdfx._model_version_seen == {}
+
+
+class TestRedirecionamento:
+    """Em 01/12/2026 a Google passa a responder pedidos a gemini-2.5-flash com
+    gemini-3.5-flash-lite. Não dá erro: o único sinal é o `model_version`."""
+
+    @pytest.mark.parametrize("pedido,servido,esperado", [
+        ("gemini-2.5-flash", "gemini-3.5-flash-lite", True),
+        ("gemini-2.5-flash", "gemini-2.5-flash-lite", True),   # -lite é OUTRO modelo
+        ("gemini-3.6-flash", "gemini-3.6-flash", False),
+        ("gemini-3.6-flash", "gemini-3.6-flash-001", False),   # sufixo de versão
+        ("gemini-flash-latest", "gemini-3.6-flash", False),    # alias troca por natureza
+        ("gemini-3.6-flash", None, False),
+    ])
+    def test_detecta(self, pedido, servido, esperado):
+        assert pdfx._foi_redirecionado(pedido, servido) is esperado
+
+    def test_redirecionamento_ja_na_primeira_vez_vira_warning(self, caplog):
+        """Antes só avisava se a troca acontecesse com o processo já de pé e
+        depois de ter visto o modelo antigo. Após um restart, virava INFO."""
+        import logging
+        with caplog.at_level(logging.INFO):
+            servido = pdfx._log_model_version(
+                "gemini-2.5-flash", _Resp(model_version="gemini-3.5-flash-lite"))
+        assert servido == "gemini-3.5-flash-lite"
+        avisos = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert avisos and "redirecionado" in avisos[0].message
+
+    def test_modelo_certo_nao_avisa(self, caplog):
+        import logging
+        with caplog.at_level(logging.INFO):
+            pdfx._log_model_version("gemini-3.6-flash", _Resp(model_version="gemini-3.6-flash"))
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+# Com o marcador, a página não cai em `analysis_unseparated` (que marcaria
+# incompleto por outro motivo e mascararia o que estes testes checam).
+_OK = f"texto\n{pdfx.VISION_ANALYSIS_MARKER}\nsem imagem de exame"
+
+
+class TestModeloNaResposta:
+    def _pdf_escaneado(self, make_pdf):
+        return make_pdf([{"text": ""}, {"text": ""}])  # sem texto → Vision
+
+    def test_resposta_diz_quem_transcreveu(self, mocker, fake_gemini_client, make_pdf):
+        fake = fake_gemini_client({
+            pdfx.VISION_MODEL: lambda m, c: _Resp(_OK, model_version=m)})
+        mocker.patch.object(pdfx, "setup_gemini", return_value=fake)
+        r = pdfx.process_pdf(self._pdf_escaneado(make_pdf))
+        assert r["vision_models"] == {"1": pdfx.VISION_MODEL, "2": pdfx.VISION_MODEL}
+        assert r["pages_model_redirected"] == []
+        assert r["complete"] is True
+
+    def test_fallback_aparece_na_resposta(self, mocker, fake_gemini_client, make_pdf):
+        fake = fake_gemini_client({
+            pdfx.VISION_MODEL: "",  # vazio (ex.: recitation) → cai no fallback
+            pdfx.VISION_MODEL_FALLBACK: lambda m, c: _Resp("resgatado", model_version=m)})
+        mocker.patch.object(pdfx, "setup_gemini", return_value=fake)
+        r = pdfx.process_pdf(make_pdf([{"text": ""}]))
+        assert r["vision_models"] == {"1": pdfx.VISION_MODEL_FALLBACK}
+        assert r["pages_model_redirected"] == []
+
+    def test_redirecionamento_aparece_sem_marcar_incompleto(
+            self, mocker, fake_gemini_client, make_pdf):
+        """O texto veio inteiro, só de outro modelo: sinaliza, mas não é perda."""
+        fake = fake_gemini_client({
+            pdfx.VISION_MODEL: lambda m, c: _Resp(_OK, model_version="gemini-9-lite")})
+        mocker.patch.object(pdfx, "setup_gemini", return_value=fake)
+        r = pdfx.process_pdf(make_pdf([{"text": ""}]))
+        assert r["vision_models"] == {"1": "gemini-9-lite"}
+        assert r["pages_model_redirected"] == [1]
+        assert r["complete"] is True
+
+    def test_mock_sem_model_version_usa_o_nome_pedido(
+            self, mocker, fake_gemini_client, make_pdf):
+        fake = fake_gemini_client({pdfx.VISION_MODEL: "ok"})
+        mocker.patch.object(pdfx, "setup_gemini", return_value=fake)
+        r = pdfx.process_pdf(make_pdf([{"text": ""}]))
+        assert r["vision_models"] == {"1": pdfx.VISION_MODEL}
+        assert r["pages_model_redirected"] == []
 
 
 class TestThinkingConfig:

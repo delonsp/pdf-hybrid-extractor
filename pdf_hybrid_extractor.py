@@ -136,10 +136,17 @@ ABORT_ON_CLIENT_DISCONNECT = os.getenv("ABORT_ON_CLIENT_DISCONNECT", "true").low
 # comportamento de hoje, congela ele: o prompt de transcrição e o teto de tokens
 # foram calibrados contra este modelo, e o alias trocaria os três de uma vez,
 # sem deploy e sem aviso. Para atualizar: rodar --check-models e --benchmark.
-# Fallback: 2.5-flash (estável). Cascata é per-page — falha pontual no primário
-# não derruba o PDF inteiro.
+# Fallback: 3.8-flash. Cascata é per-page — falha pontual no primário não
+# derruba o PDF inteiro. Em produção o fallback serve quase só para resgatar
+# páginas que o primário devolve vazias por `recitation`.
+# Era gemini-2.5-flash até 26/11/2026: a partir de 01/12/2026 a Google roteia
+# esse ID para gemini-3.5-flash-lite, sem erro e sem deploy. Medido antes de
+# trocar (laudo sintético escaneado, 22 linhas, 3 rodadas por modelo):
+# 3.6-flash, 2.5-flash e 3.8-flash = 0 erros; 3.5-flash-lite trocou separador
+# (1.025 → 1,025) e errou palavra. Não medido: se o 3.8 resgata recitation tão
+# bem quanto o 2.5 resgatava — acompanhar "fallback ... ok" nos logs.
 VISION_MODEL = os.getenv("VISION_MODEL", "gemini-3.6-flash")
-VISION_MODEL_FALLBACK = os.getenv("VISION_MODEL_FALLBACK", "gemini-2.5-flash")
+VISION_MODEL_FALLBACK = os.getenv("VISION_MODEL_FALLBACK", "gemini-3.8-flash")
 # Nível de raciocínio. NÃO setado por padrão de propósito: baixar o thinking no
 # escuro pode piorar o OCR, que é justamente o que não se quer perder. Medir com
 # `--benchmark` antes de fixar. Valores: minimal | low | medium | high.
@@ -542,22 +549,46 @@ def _inspect_response(response) -> tuple[str, str | None]:
 _model_version_seen: dict[str, str] = {}
 
 
-def _log_model_version(requested: str, response) -> None:
+def _foi_redirecionado(requested: str, served: str | None) -> bool:
+    """True se a Google respondeu com OUTRO modelo para um ID fixo.
+
+    É o que acontece quando um modelo é descontinuado: o ID antigo continua
+    respondendo, só que por outro modelo (2.5-flash → 3.5-flash-lite em
+    01/12/2026). Sem erro nenhum — a única pista é o `model_version`.
+    Alias (`*-latest`) não conta: trocar por trás é a natureza dele. Sufixo de
+    versão (`-001`) é o mesmo modelo; `-lite` NÃO é."""
+    if not served or requested.endswith("latest"):
+        return False
+    return re.fullmatch(rf"{re.escape(requested)}(-\d+)?", served) is None
+
+
+def _log_model_version(requested: str, response) -> str | None:
+    """Loga qual modelo atendeu e devolve o nome dele (None se a resposta não
+    informar)."""
     try:
         served = getattr(response, "model_version", None)
     except Exception:
-        return
-    if not served or _model_version_seen.get(requested) == served:
-        return
+        return None
+    if not served:
+        return None
     anterior = _model_version_seen.get(requested)
+    if anterior == served:
+        return served
     _model_version_seen[requested] = served
     if anterior:
         logger.warning(
             f"[modelo] '{requested}' MUDOU de {anterior} para {served} — "
-            f"o alias foi trocado sob o serviço"
+            f"a Google trocou o modelo por trás do ID, sem deploy"
+        )
+    elif _foi_redirecionado(requested, served):
+        logger.warning(
+            f"[modelo] pedido '{requested}', mas quem respondeu foi {served} — "
+            f"ID redirecionado (descontinuação?). Rodar --benchmark e fixar o "
+            f"modelo novo de propósito"
         )
     else:
         logger.info(f"[modelo] '{requested}' está sendo servido por {served}")
+    return served
 
 
 VALID_THINKING_LEVELS = {"minimal", "low", "medium", "high"}
@@ -625,7 +656,8 @@ def _remaining(deadline: float | None) -> float:
 
 def analyze_image_with_vision(client, image_bytes: bytes, page_num: int,
                               deadline: float | None = None,
-                              diagnostics: dict | None = None) -> str | None:
+                              diagnostics: dict | None = None,
+                              served_models: dict | None = None) -> str | None:
     """Envia imagem para Gemini Vision com retry e cascata primário→fallback,
     ambos CONDICIONAIS ao orçamento restante.
 
@@ -641,7 +673,11 @@ def analyze_image_with_vision(client, image_bytes: bytes, page_num: int,
 
     `diagnostics` (dict opcional) recebe, por página, o motivo de vazio ou
     truncamento — safety, MAX_TOKENS e recitation pedem tratamentos diferentes e
-    antes eram todos logados como "provável safety filter"."""
+    antes eram todos logados como "provável safety filter".
+
+    `served_models` (dict opcional) recebe, por página que deu certo,
+    (modelo pedido, modelo que de fato respondeu) — é o que deixa o chamador
+    ver fallback e redirecionamento da Google sem precisar ler log."""
     from google.genai import types
     image_part = types.Part.from_bytes(data=image_bytes, mime_type="image/png")
 
@@ -649,7 +685,7 @@ def analyze_image_with_vision(client, image_bytes: bytes, page_num: int,
     if VISION_MODEL_FALLBACK and VISION_MODEL_FALLBACK != VISION_MODEL:
         models_to_try.append(VISION_MODEL_FALLBACK)
 
-    estado = {"tentativas": 0}
+    estado = {"tentativas": 0, "servido": None}
 
     def _chamar(model_name):
         """Uma chamada. Devolve (texto, motivo) — exceção sobe pro chamador."""
@@ -665,10 +701,12 @@ def analyze_image_with_vision(client, image_bytes: bytes, page_num: int,
                                  else _thinking_config(types)),
             ),
         )
-        _log_model_version(model_name, response)
+        estado["servido"] = _log_model_version(model_name, response)
         return _inspect_response(response)
 
     def _registrar_sucesso(texto, motivo, model_name, idx):
+        if served_models is not None:
+            served_models[page_num] = (model_name, estado["servido"] or model_name)
         if idx > 0:
             logger.info(f"Página {page_num}: fallback {model_name} ok")
         if motivo == "truncado_max_tokens":
@@ -981,6 +1019,7 @@ def process_pdf(pdf_source: str | bytes, save_to_minio: bool = False,
         vision_results: dict[int, str | None] = {}
         aborted_pages: set[int] = set()   # prazo estourado ou chamador sumiu
         vision_diagnostics: dict[int, str] = {}
+        vision_served: dict[int, tuple[str, str]] = {}
         cancelled = False
         if to_vision_capped:
             client = setup_gemini()
@@ -1009,7 +1048,8 @@ def process_pdf(pdf_source: str | bytes, save_to_minio: bool = False,
                         continue
 
                     fut = ex.submit(analyze_image_with_vision, client, img_bytes, pn,
-                                    deadline=deadline, diagnostics=vision_diagnostics)
+                                    deadline=deadline, diagnostics=vision_diagnostics,
+                                    served_models=vision_served)
                     # Libera a vaga assim que a imagem sai de cena — inclusive em
                     # exceção, senão o semáforo seca e o loop trava pra sempre.
                     fut.add_done_callback(lambda _f: images_inflight.release())
@@ -1160,6 +1200,16 @@ def process_pdf(pdf_source: str | bytes, save_to_minio: bool = False,
             # recitation pedem reações diferentes; antes eram todos "vazio".
             "vision_diagnostics": {str(k): v for k, v in sorted(vision_diagnostics.items())},
             "pages_output_truncated": sorted(output_truncated),
+            # Qual modelo transcreveu cada página. Mostra quando o fallback
+            # entrou e, principalmente, quando a Google respondeu com outro
+            # modelo no lugar do pedido — redirecionamento de descontinuação
+            # não dá erro, só aparece aqui e no log. Não mexe em `complete`:
+            # o texto veio inteiro, só de outro modelo.
+            "vision_models": {str(k): v[1] for k, v in sorted(vision_served.items())},
+            "pages_model_redirected": sorted(
+                pn for pn, (pedido, servido) in vision_served.items()
+                if _foi_redirecionado(pedido, servido)
+            ),
             "minio_path": minio_path,
             # Explícito: quem pediu persistência precisa saber se ela aconteceu.
             # Antes a falha voltava como success:true + minio_path:null.
@@ -1581,6 +1631,8 @@ def create_app():
                     "analysis_unseparated": [],
                     "vision_diagnostics": {},
                     "pages_output_truncated": [],
+                    "vision_models": {},
+                    "pages_model_redirected": [],
                     "minio_stored": None,
                     "minio_error": None,
                     "minio_path": None,
