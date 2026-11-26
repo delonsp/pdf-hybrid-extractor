@@ -25,7 +25,7 @@ python3 pdf_hybrid_extractor.py <pdf_url_or_path>
 PDF_EXTRACTOR_TOKEN=dev python3 pdf_hybrid_extractor.py --serve --port 5050
 
 # Production (matches Dockerfile)
-gunicorn --bind 0.0.0.0:5050 --workers 1 --threads 4 --worker-class gthread --backlog 32 --timeout 480 'pdf_hybrid_extractor:create_app()'
+gunicorn --bind 0.0.0.0:5050 --workers 1 --threads 8 --worker-class gthread --backlog 32 --timeout 480 --no-control-socket 'pdf_hybrid_extractor:create_app()'
 
 # Docker
 docker build -t pdf-hybrid-extractor . && docker run -p 5050:5050 -e GEMINI_API_KEY=... -e PDF_EXTRACTOR_TOKEN=... pdf-hybrid-extractor

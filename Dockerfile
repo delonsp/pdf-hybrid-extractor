@@ -44,4 +44,9 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 # o /health respondendo e o 503 rápido. A aplicação valida e loga erro se furar.
 # `exec` na forma shell: sem ele o gunicorn viraria filho do sh e não receberia
 # os sinais de parada do Docker.
-CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:5050 --workers 1 --threads ${GUNICORN_THREADS:-8} --worker-class gthread --backlog 32 --timeout 480 'pdf_hybrid_extractor:create_app()'"]
+# --no-control-socket: o gunicorn 26 abre um "painel de controle" (socket em
+# ~/.gunicorn/) para administrar o servidor em execução. Não usamos, e com o
+# container somente-leitura ele falhava ao criar a pasta e logava ERROR a cada
+# início ("Control server error: Read-only file system"). Desligado: some o
+# ruído no log e um canal de administração sem uso deixa de existir.
+CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:5050 --workers 1 --threads ${GUNICORN_THREADS:-8} --worker-class gthread --backlog 32 --timeout 480 --no-control-socket 'pdf_hybrid_extractor:create_app()'"]
